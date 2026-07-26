@@ -9,13 +9,16 @@ Solo founders, product builders, and small creator teams who want an agent to pr
 ```bash
 python3 room_runtime.py demo --out /tmp/room-user-test
 open /tmp/room-user-test/index.html
+python3 room_runtime.py redirect /tmp/room-user-test "Make the first action measurable in one session"
+python3 room_runtime.py approve /tmp/room-user-test
 ```
 
 Inspect the event stream and answer:
 
-1. Could you tell what the agent did and what it did not do?
-2. Where would you want a human approval checkpoint in your own workflow?
-3. What artifact would make this useful enough to run twice a week?
+1. Could you tell what the agent did and what it did not do before approval?
+2. Did the artifact/event reveal motion help you understand the run, or distract from it?
+3. Where would you want a human approval checkpoint in your own workflow?
+4. What artifact would make this useful enough to run twice a week?
 
 Please open a GitHub issue with your workflow, the missing control, and whether you would trust a real model adapter to draft the artifact.
 

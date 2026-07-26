@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from room_runtime import create_launch_room
+from room_runtime import create_launch_room, render_html
 
 
 class RoomTests(unittest.TestCase):
@@ -28,6 +28,23 @@ class RoomTests(unittest.TestCase):
             self.assertTrue((Path(directory) / "room.json").exists())
             self.assertTrue((Path(directory) / "index.html").exists())
             self.assertTrue((Path(directory) / "artifacts" / "hypothesis.md").exists())
+
+    def test_inspector_renders_untrusted_content_as_text(self):
+        room = create_launch_room("<img src=x onerror=alert(1)>", "builders", [])
+        html = render_html(room)
+        self.assertNotIn("innerHTML", html)
+        self.assertIn("textContent", html)
+
+    def test_room_round_trips_before_explicit_approval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            room = create_launch_room("validate a launch", "builders", [])
+            room.save(path)
+            from room_runtime import load_room
+            restored = load_room(path)
+            self.assertEqual(restored.status, "awaiting_approval")
+            restored.approve()
+            self.assertEqual(restored.status, "completed")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-labelledby="title desc">
+  <title id="title">Small Software Room mark</title>
+  <desc id="desc">A bright room outline with a visible control point.</desc>
+  <rect width="96" height="96" rx="24" fill="#101923"/>
+  <path d="M25 68V28h46v40M25 50h46M48 28v40" fill="none" stroke="#9ee6c0" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="48" cy="50" r="8" fill="#f4c27a" stroke="#101923" stroke-width="4"/>
+</svg>

@@ -37,6 +37,24 @@ python3 room_runtime.py approve demo-out
 
 The demo has no API key and no cloud dependency. The room protocol, event stream, approval boundary, and verification loop are useful before connecting a real model.
 
+## Run a real planner
+
+The same approval-controlled room can call an OpenAI-compatible model endpoint. The planner is constrained to return the five declared artifacts as JSON; the room verifies them and still stops for a human decision:
+
+```bash
+export ROOM_API_KEY=your-key
+python3 room_runtime.py create \
+  --goal "turn support tickets into a weekly product feedback loop" \
+  --audience "product teams" \
+  --constraint "do not expose customer data" \
+  --planner openai-compatible \
+  --model gpt-4o-mini \
+  --out product-room
+open product-room/index.html
+```
+
+Set `ROOM_BASE_URL` for a self-hosted `/v1/chat/completions` endpoint. The room records planner model, latency, and usage metadata in the event stream; API keys are never persisted.
+
 ## What is here
 
 - durable room state in `room.json`
@@ -44,7 +62,7 @@ The demo has no API key and no cloud dependency. The room protocol, event stream
 - explicit tool policy
 - replayable event stream
 - artifact verification
-- experience records for a future personal/company memory adapter
+- experience records for a personal/company memory adapter
 - a standalone HTML inspection view
 - staged artifact and event reveals with reduced-motion support
 
@@ -52,7 +70,7 @@ The protocol and state boundaries are documented in [`docs/architecture.md`](doc
 
 ## Why it exists
 
-Agents are becoming capable, but products still hide the work or give people a coarse prompt box. A room makes the agent’s actions, checkpoints, tools, artifacts, and corrections visible. The next step is a model adapter; the control surface should remain the same.
+Agents are becoming capable, but products still hide the work or give people a coarse prompt box. A room makes the agent’s actions, checkpoints, tools, artifacts, and corrections visible. The product boundary is the room protocol: model adapters can improve planning while the control surface, verifier, event stream, and human approval boundary remain the same.
 
 ## X launch draft
 
@@ -62,7 +80,7 @@ Agents are becoming capable, but products still hide the work or give people a c
 
 ## Roadmap
 
-1. Model adapter with streamed tool calls.
+1. Explicit tool adapters with streamed, replayable calls.
 2. Shared browser session for multiple humans.
 3. Engram-compatible experience memory.
 4. Secure deployment for private team rooms.

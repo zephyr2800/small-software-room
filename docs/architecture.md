@@ -28,4 +28,4 @@ flowchart LR
 
 ## Deliberate limits
 
-The current planner is deterministic and produces launch artifacts for one example workflow. A redirect records the instruction, rebuilds the artifacts, and returns the room to the approval boundary. It does not claim to be a general autonomous product builder. The next adapter can replace the planner while preserving the state file, event names, verifier, and approval boundary.
+The deterministic planner is the offline fallback. The OpenAI-compatible planner returns the same five artifact types as structured JSON and records model, latency, and usage metadata in `planner.completed`. A redirect can invoke the selected planner again, but every run still returns to the approval boundary. The room never executes generated code or tools directly; deployment and tool adapters remain explicit product integrations.

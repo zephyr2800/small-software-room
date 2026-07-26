@@ -9,12 +9,25 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import time
+import urllib.error
+import urllib.request
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
+
+
+REQUIRED_ARTIFACTS = (
+    "hypothesis.md",
+    "research-plan.md",
+    "landing-page.md",
+    "distribution-drafts.md",
+    "success-criteria.md",
+)
 
 
 def now() -> str:
@@ -47,6 +60,7 @@ class RoomPolicy:
     allowed_tools: list[str] = field(default_factory=lambda: ["research", "draft"])
     require_approval: bool = True
     last_instruction: str = ""
+    planner: str = "deterministic"
 
 
 @dataclass
@@ -109,13 +123,13 @@ class Room:
         self.emit("approval.granted", "human", "Human approved the launch experiment")
         self.emit("run.completed", "room", "Launch Room completed")
 
-    def redirect(self, instruction: str) -> None:
+    def redirect(self, instruction: str, planner: "Planner | None" = None) -> None:
         if self.status not in {"awaiting_approval", "running"}:
             raise RuntimeError(f"Room cannot be redirected from status: {self.status}")
         self.policy.last_instruction = instruction
         self.emit("human.redirected", "human", instruction, instruction=instruction)
         self.artifacts.clear()
-        build_launch_artifacts(self)
+        build_with_planner(self, planner or DeterministicPlanner())
         failures = self.verify()
         if failures:
             raise RuntimeError("Redirected room verification failed: " + "; ".join(failures))
@@ -147,6 +161,7 @@ class Room:
             allowed_tools=list(policy_data.get("allowed_tools", ["research", "draft"])),
             require_approval=bool(policy_data.get("require_approval", True)),
             last_instruction=str(policy_data.get("last_instruction", "")),
+            planner=str(policy_data.get("planner", "deterministic")),
         )
         return cls(
             goal=str(data["goal"]),
@@ -170,28 +185,109 @@ class Room:
         (out_dir / "index.html").write_text(render_html(self), encoding="utf-8")
 
 
-def build_launch_artifacts(room: Room) -> None:
+class Planner(Protocol):
+    name: str
+
+    def build(self, room: Room) -> list[Artifact]:
+        ...
+
+
+class DeterministicPlanner:
+    name = "deterministic"
+
+    def build(self, room: Room) -> list[Artifact]:
+        constraints = "\n".join(f"- {item}" for item in room.constraints) or "- Keep the experiment small and measurable"
+        direction = f"\n\n## Latest direction\n{room.policy.last_instruction}\n" if room.policy.last_instruction else ""
+        return [
+            Artifact("hypothesis.md", f"# Launch hypothesis\n\nIf we build **{room.goal}** for **{room.audience}**, they will take a measurable first action.{direction}\n\n## Constraints\n{constraints}\n"),
+            Artifact("research-plan.md", f"# Research plan\n\n1. Find five people who match: **{room.audience}**.\n2. Ask what they do today and what makes it painful.\n3. Show the smallest version of **{room.goal}**.\n4. Record objections and willingness to try.\n\n## Evidence rule\nDo not call the hypothesis validated until three people complete the first action.{direction}\n"),
+            Artifact("landing-page.md", f"# {room.goal.title()}\n\nA focused way for {room.audience.lower()} to make progress without adding another complicated system.\n\n## The promise\nGet from the current painful workflow to a measurable next step in one session.\n\n## Call to action\nJoin the first experiment and tell us what you would replace.{direction}\n"),
+            Artifact("distribution-drafts.md", f"# Distribution drafts\n\n## X post 1 — problem\nWhat do {room.audience.lower()} do today when they need to solve: {room.goal}? I am testing a smaller, more controlled workflow. What is the most annoying part?\n\n## X post 2 — demo\nI gave an agent one messy launch goal. It produced a hypothesis, research plan, landing page, and verification trace—then stopped for approval.\n\n## X post 3 — invitation\nI am looking for five {room.audience.lower()} to try this launch experiment. The room is open source and every decision is inspectable.\n"),
+            Artifact("success-criteria.md", "# Success criteria\n\n- 5 qualified people see the experiment\n- 3 complete the first action\n- 1 asks to use the workflow again\n- Every generated artifact passes a human review checkpoint\n"),
+        ]
+
+
+class OpenAICompatiblePlanner:
+    """Generate structured room artifacts from an OpenAI-compatible endpoint."""
+
+    name = "openai-compatible"
+
+    def __init__(self, base_url: str, model: str, api_key: str | None = None, timeout: float = 60.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.api_key = api_key
+        self.timeout = timeout
+        self.last_metadata: dict[str, Any] = {}
+
+    def build(self, room: Room) -> list[Artifact]:
+        endpoint = self.base_url if self.base_url.endswith("/chat/completions") else f"{self.base_url}/chat/completions"
+        system = "Return only JSON with an artifacts array. Each artifact must have name, content, and kind. Do not include code or tool calls."
+        user = json.dumps({"goal": room.goal, "audience": room.audience, "constraints": room.constraints, "latest_human_direction": room.policy.last_instruction, "required_artifacts": REQUIRED_ARTIFACTS})
+        body = {"model": self.model, "temperature": 0, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        request = urllib.request.Request(endpoint, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+        started = time.perf_counter()
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Planner request failed: {exc}") from exc
+        content = payload.get("choices", [{}])[0].get("message", {}).get("content", "")
+        if not isinstance(content, str):
+            raise RuntimeError("Planner response did not contain text content")
+        content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.IGNORECASE)
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Planner response was not valid JSON") from exc
+        raw_artifacts = data.get("artifacts") if isinstance(data, dict) else None
+        if not isinstance(raw_artifacts, list):
+            raise RuntimeError("Planner response must contain an artifacts array")
+        by_name = {item.get("name"): item for item in raw_artifacts if isinstance(item, dict)}
+        missing = [name for name in REQUIRED_ARTIFACTS if name not in by_name]
+        if missing:
+            raise RuntimeError("Planner omitted required artifacts: " + ", ".join(missing))
+        artifacts: list[Artifact] = []
+        for name in REQUIRED_ARTIFACTS:
+            item = by_name[name]
+            if not isinstance(item.get("content"), str) or not item["content"].strip():
+                raise RuntimeError(f"Planner returned empty content for {name}")
+            artifacts.append(Artifact(name, item["content"], str(item.get("kind", "markdown"))))
+        self.last_metadata = {"planner": self.name, "model": self.model, "latency_ms": round((time.perf_counter() - started) * 1000, 1), "usage": payload.get("usage", {})}
+        return artifacts
+
+
+def build_with_planner(room: Room, planner: Planner) -> None:
     room.status = "running"
+    room.policy.planner = planner.name
     room.emit("run.started", "human", f"Started a Launch Room for {room.goal}", goal=room.goal)
-    room.emit("plan.created", "agent", "Created a five-artifact launch experiment plan")
-    constraints = "\n".join(f"- {item}" for item in room.constraints) or "- Keep the experiment small and measurable"
-    direction = f"\n\n## Latest direction\n{room.policy.last_instruction}\n" if room.policy.last_instruction else ""
-    room.add_artifact("hypothesis.md", f"# Launch hypothesis\n\nIf we build **{room.goal}** for **{room.audience}**, they will take a measurable first action.{direction}\n\n## Constraints\n{constraints}\n")
-    room.add_artifact("research-plan.md", f"# Research plan\n\n1. Find five people who match: **{room.audience}**.\n2. Ask what they do today and what makes it painful.\n3. Show the smallest version of **{room.goal}**.\n4. Record objections and willingness to try.\n\n## Evidence rule\nDo not call the hypothesis validated until three people complete the first action.{direction}\n")
-    room.add_artifact("landing-page.md", f"# {room.goal.title()}\n\nA focused way for {room.audience.lower()} to make progress without adding another complicated system.\n\n## The promise\nGet from the current painful workflow to a measurable next step in one session.\n\n## Call to action\nJoin the first experiment and tell us what you would replace.{direction}\n")
-    room.add_artifact("distribution-drafts.md", f"# Distribution drafts\n\n## X post 1 — problem\nWhat do {room.audience.lower()} do today when they need to solve: {room.goal}? I am testing a smaller, more controlled workflow. What is the most annoying part?\n\n## X post 2 — demo\nI gave an agent one messy launch goal. It produced a hypothesis, research plan, landing page, and verification trace—then stopped for approval.\n\n## X post 3 — invitation\nI am looking for five {room.audience.lower()} to try this launch experiment. The room is open source and every decision is inspectable.\n")
-    room.add_artifact("success-criteria.md", "# Success criteria\n\n- 5 qualified people see the experiment\n- 3 complete the first action\n- 1 asks to use the workflow again\n- Every generated artifact passes a human review checkpoint\n")
+    room.emit("plan.created", "agent", "Created a five-artifact launch experiment plan", planner=planner.name)
+    for artifact in planner.build(room):
+        room.add_artifact(artifact.name, artifact.content, artifact.kind)
+    room.emit("planner.completed", "agent", "Planner returned structured artifacts", **getattr(planner, "last_metadata", {}))
     room.emit("artifacts.generated", "agent", "Draft artifacts generated within the room policy", tools=room.policy.allowed_tools)
 
 
-def create_launch_room(goal: str, audience: str, constraints: list[str]) -> Room:
+def build_launch_artifacts(room: Room) -> None:
+    build_with_planner(room, DeterministicPlanner())
+
+
+def create_launch_room(goal: str, audience: str, constraints: list[str], planner: Planner | None = None) -> Room:
     room = Room(goal=goal, audience=audience, constraints=constraints)
-    build_launch_artifacts(room)
+    build_with_planner(room, planner or DeterministicPlanner())
     failures = room.verify()
     if failures:
         raise RuntimeError("Launch Room verification failed: " + "; ".join(failures))
     room.request_approval("Review the experiment artifacts, then approve or redirect the room")
     return room
+
+
+def planner_from_args(args: argparse.Namespace) -> Planner:
+    if args.planner == "deterministic":
+        return DeterministicPlanner()
+    return OpenAICompatiblePlanner(args.base_url, args.model, os.environ.get(args.api_key_env), args.timeout)
 
 
 def load_room(path: Path) -> Room:
@@ -233,26 +329,43 @@ renderArtifacts();renderEvents();document.querySelectorAll('[data-filter]').forE
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Small Software Room — controlled agent workflow demo")
+    parser = argparse.ArgumentParser(description="Small Software Room — controlled agent workflow runtime")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_planner_options(command: argparse.ArgumentParser) -> None:
+        command.add_argument("--planner", choices=("deterministic", "openai-compatible"), default="deterministic")
+        command.add_argument("--base-url", default=os.environ.get("ROOM_BASE_URL", "https://api.openai.com/v1"))
+        command.add_argument("--model", default=os.environ.get("ROOM_MODEL", "gpt-4o-mini"))
+        command.add_argument("--api-key-env", default="ROOM_API_KEY")
+        command.add_argument("--timeout", type=float, default=60.0)
+
     demo = sub.add_parser("demo", help="run the deterministic Launch Room demo")
     demo.add_argument("--out", type=Path, default=Path("demo-out"))
     demo.add_argument("--goal", default="validate a focused launch experiment")
     demo.add_argument("--audience", default="solo founders and small creator teams")
     demo.add_argument("--constraint", action="append", default=[])
     demo.add_argument("--approve", action="store_true", help="explicitly approve after generating the room")
+    add_planner_options(demo)
+    create = sub.add_parser("create", help="create a room with a deterministic or model-backed planner")
+    create.add_argument("--goal", required=True)
+    create.add_argument("--audience", required=True)
+    create.add_argument("--constraint", action="append", default=[])
+    create.add_argument("--out", type=Path, required=True)
+    create.add_argument("--approve", action="store_true")
+    add_planner_options(create)
     inspect = sub.add_parser("inspect", help="inspect a saved room")
     inspect.add_argument("path", type=Path)
     redirect = sub.add_parser("redirect", help="record a human instruction on a saved room")
     redirect.add_argument("path", type=Path)
     redirect.add_argument("instruction")
+    add_planner_options(redirect)
     approve = sub.add_parser("approve", help="record explicit human approval on a saved room")
     approve.add_argument("path", type=Path)
     cancel = sub.add_parser("cancel", help="cancel a saved room")
     cancel.add_argument("path", type=Path)
     args = parser.parse_args()
-    if args.command == "demo":
-        room = create_launch_room(args.goal, args.audience, args.constraint)
+    if args.command in {"demo", "create"}:
+        room = create_launch_room(args.goal, args.audience, args.constraint, planner_from_args(args))
         if args.approve:
             room.approve()
         room.save(args.out)
@@ -265,7 +378,7 @@ def main() -> None:
         print(f"{len(room.artifacts)} artifacts · {len(room.events)} events · {len(room.experiences)} experiences")
     elif args.command == "redirect":
         room = load_room(args.path)
-        room.redirect(args.instruction)
+        room.redirect(args.instruction, planner_from_args(args))
         room.save(args.path)
         print(f"Recorded redirect on {room.room_id}")
     elif args.command == "approve":

@@ -11,3 +11,4 @@
 - Added staged reveals and reduced-motion support to the inspection view.
 - Redirects now rebuild artifacts and approval re-runs verification.
 - Added a safe, portable demo wrapper and accessibility state for filters.
+- Added an OpenAI-compatible structured planner with model/latency/usage trace metadata while preserving human approval.

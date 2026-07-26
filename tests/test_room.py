@@ -4,7 +4,20 @@ import json
 from unittest.mock import patch
 from pathlib import Path
 
-from room_runtime import OpenAICompatiblePlanner, create_launch_room, render_html
+from room_runtime import (
+    AuthorizationError,
+    ConcurrentWriteError,
+    LegacyRoomError,
+    Room,
+    RoomIntegrityError,
+    RoomPolicy,
+    OpenAICompatiblePlanner,
+    build_with_planner,
+    create_launch_room,
+    load_room,
+    migrate_legacy_room,
+    render_html,
+)
 
 
 class RoomTests(unittest.TestCase):
@@ -103,6 +116,69 @@ class RoomTests(unittest.TestCase):
         self.assertEqual(planner_event.data["model"], "local-model")
         self.assertEqual(planner_event.data["usage"]["total_tokens"], 50)
         self.assertEqual(request.call_args.args[0].full_url, "http://localhost:8000/v1/chat/completions")
+
+    def test_persisted_metadata_and_artifacts_are_tamper_evident(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            room = create_launch_room("validate a launch", "builders", [])
+            room.save(path)
+            room_data = json.loads((path / "room.json").read_text(encoding="utf-8"))
+            room_data["status"] = "completed"
+            (path / "room.json").write_text(json.dumps(room_data), encoding="utf-8")
+            with self.assertRaises(RoomIntegrityError):
+                load_room(path)
+
+            artifact_path = Path(directory) / "artifact-tamper"
+            artifact_room = create_launch_room("validate a launch", "builders", [])
+            artifact_room.save(artifact_path)
+            artifact = artifact_path / "artifacts" / "hypothesis.md"
+            artifact.write_text(artifact.read_text(encoding="utf-8") + "tampered\n", encoding="utf-8")
+            with self.assertRaises(RoomIntegrityError):
+                load_room(artifact_path)
+
+    def test_stale_room_revision_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            room = create_launch_room("validate a launch", "builders", [])
+            room.save(path)
+            first = load_room(path)
+            second = load_room(path)
+            first.redirect("Use a smaller success criterion")
+            first.save(path)
+            second.redirect("Use a different success criterion")
+            with self.assertRaises(ConcurrentWriteError):
+                second.save(path)
+
+    def test_legacy_migration_is_explicit_and_durable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            legacy = {
+                "room_id": "legacy-room",
+                "goal": "validate a launch",
+                "audience": "builders",
+                "constraints": [],
+                "status": "created",
+                "policy": {"allowed_tools": ["research"], "require_approval": True},
+                "events": [],
+                "artifacts": [],
+                "experiences": [],
+            }
+            (path / "room.json").write_text(json.dumps(legacy), encoding="utf-8")
+            with self.assertRaises(LegacyRoomError):
+                load_room(path)
+            migrated = migrate_legacy_room(path)
+            self.assertEqual(migrated.schema_version, 2)
+            self.assertTrue((path / "integrity.json").exists())
+            self.assertEqual(load_room(path).migration["from_schema_version"], 1)
+
+    def test_approval_policy_and_tool_claims_fail_closed(self):
+        room = Room("test a launch", "builders", [], policy=RoomPolicy(require_approval=False))
+        build_with_planner(room, type("Planner", (), {"name": "test", "build": lambda self, value: []})())
+        with self.assertRaises(AuthorizationError):
+            room.claim_tool("shell")
+        room.request_approval("policy permits completion")
+        self.assertEqual(room.status, "completed")
+        self.assertTrue(any(event.kind == "approval.bypassed" for event in room.events))
 
 
 if __name__ == "__main__":

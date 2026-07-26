@@ -6,3 +6,8 @@
 - Added durable room/event/artifact state.
 - Added human redirect, approval, cancellation, and verification controls.
 - Added a standalone HTML inspection view.
+- Added an explicit approve/redirect/cancel CLI flow.
+- Hardened the inspector against user/model-controlled HTML.
+- Added staged reveals and reduced-motion support to the inspection view.
+- Redirects now rebuild artifacts and approval re-runs verification.
+- Added a safe, portable demo wrapper and accessibility state for filters.

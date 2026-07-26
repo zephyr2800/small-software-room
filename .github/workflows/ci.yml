@@ -19,3 +19,9 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Run demo
         run: python room_runtime.py demo --out /tmp/room-ci-demo
+      - name: Run shipped wrapper from another directory
+        working-directory: /tmp
+        run: bash "$GITHUB_WORKSPACE/demo.sh" /tmp/room-wrapper-demo
+      - name: Assert human boundary
+        run: |
+          python -c "import json; from pathlib import Path; d=json.loads(Path('/tmp/room-ci-demo/room.json').read_text()); assert d['status'] == 'awaiting_approval'; assert len(d['artifacts']) == 5; assert any(e['kind'] == 'approval.requested' for e in d['events'])"

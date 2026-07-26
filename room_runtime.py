@@ -13,7 +13,6 @@ import re
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +96,9 @@ class Room:
     def approve(self) -> None:
         if self.status != "awaiting_approval":
             raise RuntimeError(f"Room is not awaiting approval: {self.status}")
+        failures = self.verify()
+        if failures:
+            raise RuntimeError("Cannot approve an unverified room: " + "; ".join(failures))
         self.status = "completed"
         self.experiences.append({
             "context": self.goal,
@@ -112,6 +114,12 @@ class Room:
             raise RuntimeError(f"Room cannot be redirected from status: {self.status}")
         self.policy.last_instruction = instruction
         self.emit("human.redirected", "human", instruction, instruction=instruction)
+        self.artifacts.clear()
+        build_launch_artifacts(self)
+        failures = self.verify()
+        if failures:
+            raise RuntimeError("Redirected room verification failed: " + "; ".join(failures))
+        self.request_approval("Review the revised artifacts, then approve or redirect the room")
 
     def cancel(self) -> None:
         if self.status == "completed":
@@ -132,6 +140,26 @@ class Room:
             "experiences": self.experiences,
         }
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Room":
+        policy_data = data.get("policy", {})
+        policy = RoomPolicy(
+            allowed_tools=list(policy_data.get("allowed_tools", ["research", "draft"])),
+            require_approval=bool(policy_data.get("require_approval", True)),
+            last_instruction=str(policy_data.get("last_instruction", "")),
+        )
+        return cls(
+            goal=str(data["goal"]),
+            audience=str(data["audience"]),
+            constraints=[str(item) for item in data.get("constraints", [])],
+            room_id=str(data["room_id"]),
+            status=str(data.get("status", "created")),
+            policy=policy,
+            events=[Event(**event) for event in data.get("events", [])],
+            artifacts=[Artifact(**artifact) for artifact in data.get("artifacts", [])],
+            experiences=[dict(experience) for experience in data.get("experiences", [])],
+        )
+
     def save(self, out_dir: Path) -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
         artifact_dir = out_dir / "artifacts"
@@ -147,12 +175,13 @@ def build_launch_artifacts(room: Room) -> None:
     room.emit("run.started", "human", f"Started a Launch Room for {room.goal}", goal=room.goal)
     room.emit("plan.created", "agent", "Created a five-artifact launch experiment plan")
     constraints = "\n".join(f"- {item}" for item in room.constraints) or "- Keep the experiment small and measurable"
-    room.add_artifact("hypothesis.md", f"# Launch hypothesis\n\nIf we build **{room.goal}** for **{room.audience}**, they will take a measurable first action.\n\n## Constraints\n{constraints}\n")
-    room.add_artifact("research-plan.md", f"# Research plan\n\n1. Find five people who match: **{room.audience}**.\n2. Ask what they do today and what makes it painful.\n3. Show the smallest version of **{room.goal}**.\n4. Record objections and willingness to try.\n\n## Evidence rule\nDo not call the hypothesis validated until three people complete the first action.\n")
-    room.add_artifact("landing-page.md", f"# {room.goal.title()}\n\nA focused way for {room.audience.lower()} to make progress without adding another complicated system.\n\n## The promise\nGet from the current painful workflow to a measurable next step in one session.\n\n## Call to action\nJoin the first experiment and tell us what you would replace.\n")
+    direction = f"\n\n## Latest direction\n{room.policy.last_instruction}\n" if room.policy.last_instruction else ""
+    room.add_artifact("hypothesis.md", f"# Launch hypothesis\n\nIf we build **{room.goal}** for **{room.audience}**, they will take a measurable first action.{direction}\n\n## Constraints\n{constraints}\n")
+    room.add_artifact("research-plan.md", f"# Research plan\n\n1. Find five people who match: **{room.audience}**.\n2. Ask what they do today and what makes it painful.\n3. Show the smallest version of **{room.goal}**.\n4. Record objections and willingness to try.\n\n## Evidence rule\nDo not call the hypothesis validated until three people complete the first action.{direction}\n")
+    room.add_artifact("landing-page.md", f"# {room.goal.title()}\n\nA focused way for {room.audience.lower()} to make progress without adding another complicated system.\n\n## The promise\nGet from the current painful workflow to a measurable next step in one session.\n\n## Call to action\nJoin the first experiment and tell us what you would replace.{direction}\n")
     room.add_artifact("distribution-drafts.md", f"# Distribution drafts\n\n## X post 1 — problem\nWhat do {room.audience.lower()} do today when they need to solve: {room.goal}? I am testing a smaller, more controlled workflow. What is the most annoying part?\n\n## X post 2 — demo\nI gave an agent one messy launch goal. It produced a hypothesis, research plan, landing page, and verification trace—then stopped for approval.\n\n## X post 3 — invitation\nI am looking for five {room.audience.lower()} to try this launch experiment. The room is open source and every decision is inspectable.\n")
     room.add_artifact("success-criteria.md", "# Success criteria\n\n- 5 qualified people see the experiment\n- 3 complete the first action\n- 1 asks to use the workflow again\n- Every generated artifact passes a human review checkpoint\n")
-    room.emit("tool.completed", "agent", "Draft tools completed within the room policy", tools=room.policy.allowed_tools)
+    room.emit("artifacts.generated", "agent", "Draft artifacts generated within the room policy", tools=room.policy.allowed_tools)
 
 
 def create_launch_room(goal: str, audience: str, constraints: list[str]) -> Room:
@@ -165,13 +194,42 @@ def create_launch_room(goal: str, audience: str, constraints: list[str]) -> Room
     return room
 
 
+def load_room(path: Path) -> Room:
+    return Room.from_dict(json.loads((path / "room.json").read_text(encoding="utf-8")))
+
+
 def render_html(room: Room) -> str:
-    payload = json.dumps(room.to_dict(), indent=2).replace("</", "<\\/")
-    return f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Launch Room {escape(room.room_id)}</title>
-<style>body{{font:16px system-ui;max-width:980px;margin:40px auto;padding:0 20px;color:#202124}}.pill{{padding:4px 10px;border-radius:999px;background:#e8f0fe}}.grid{{display:grid;grid-template-columns:1fr 1fr;gap:16px}}article{{border:1px solid #ddd;border-radius:12px;padding:16px;white-space:pre-wrap}}code{{font-size:12px}}</style>
-</head><body><h1>Launch Room</h1><p><span class="pill" id="status"></span> <code>{escape(room.room_id)}</code></p><p id="goal"></p><div class="grid"><section><h2>Artifacts</h2><div id="artifacts"></div></section><section><h2>Event stream</h2><div id="events"></div></section></div>
-<script>const room={payload};document.querySelector('#status').textContent=room.status;document.querySelector('#goal').textContent=room.goal+' for '+room.audience;document.querySelector('#artifacts').innerHTML=room.artifacts.map(a=>`<article><h3>${{a.name}} ${{a.verified?'✓':''}}</h3>${{a.content}}</article>`).join('');document.querySelector('#events').innerHTML=room.events.map(e=>`<article><b>${{e.kind}}</b><br>${{e.message}}</article>`).join('');</script></body></html>"""
+    # Embed data as JSON, then render all user/model-controlled fields with
+    # textContent. The inspector is a public artifact and must remain safe
+    # when a goal or generated artifact contains HTML-looking text.
+    payload = json.dumps(room.to_dict(), separators=(",", ":")).replace("</", "<\\/")
+    template = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="An inspectable Launch Room run with human checkpoints and verification.">
+<title>Launch Room</title>
+<style>
+:root{--bg:#0d1016;--panel:#141923;--panel-2:#181f2c;--line:#283143;--text:#e7edf5;--muted:#8995a8;--blue:#86a9df;--sage:#91c6aa;--sand:#d7b47b;--rose:#d28d92;--shadow:0 20px 60px rgba(0,0,0,.22);--ease:cubic-bezier(.23,1,.32,1)}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 80% -10%,#1c2b43 0,transparent 38%),var(--bg);color:var(--text);font:14px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace}button{font:inherit;color:inherit;cursor:pointer}.shell{max-width:1180px;margin:0 auto;padding:28px 24px 56px}.topbar{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:12px;letter-spacing:.08em;text-transform:uppercase}.brand{display:flex;align-items:center;gap:10px;color:var(--text);font-weight:700}.mark{width:28px;height:28px;border:1px solid var(--blue);border-radius:8px;display:grid;place-items:center;color:var(--blue);box-shadow:0 0 0 5px rgba(134,169,223,.08)}.hero{padding:76px 0 48px;max-width:800px}.eyebrow{color:var(--sage);font-size:11px;letter-spacing:.18em;text-transform:uppercase}.hero h1{font:600 clamp(42px,7vw,82px)/.95 system-ui,-apple-system,sans-serif;letter-spacing:-.065em;margin:16px 0 20px}.lede{color:var(--muted);font-size:16px;max-width:72ch;margin:0}.meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:26px}.pill{border:1px solid var(--line);border-radius:999px;padding:7px 11px;color:var(--muted);background:rgba(20,25,35,.8)}.pill.status{color:var(--sage);border-color:rgba(145,198,170,.38)}.pill.status[data-status=awaiting_approval]{color:var(--sand);border-color:rgba(215,180,123,.4)}.workspace{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(320px,.85fr);gap:18px}.panel{background:linear-gradient(180deg,rgba(24,31,44,.92),rgba(20,25,35,.92));border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);overflow:hidden}.panel-head{display:flex;justify-content:space-between;align-items:center;padding:17px 18px;border-bottom:1px solid var(--line)}.panel-title{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}.filters{display:flex;gap:6px}.filter{border:1px solid transparent;background:transparent;color:var(--muted);border-radius:8px;padding:5px 8px;font-size:11px;transition:color 160ms ease-out,background 160ms ease-out,transform 160ms ease-out}.filter:hover{color:var(--text);background:var(--panel-2)}.filter:active{transform:scale(.97)}.filter.active{color:var(--text);background:#26334a;border-color:#3a4c6b}.list{padding:12px}.artifact-card,.event-card{border:1px solid transparent;border-radius:13px;padding:15px;margin-bottom:9px;animation:reveal 520ms var(--ease) both;animation-delay:var(--delay,0ms);transition:transform 180ms var(--ease),border-color 180ms ease,background 180ms ease}.artifact-card{background:rgba(13,16,22,.45)}.artifact-card:hover,.event-card:hover{transform:translateY(-2px);border-color:#3c4c65;background:rgba(34,44,61,.66)}.artifact-card[hidden]{display:none}.artifact-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.artifact-name{font-weight:700;color:var(--text)}.check{color:var(--sage);font-size:12px}.artifact-card pre{white-space:pre-wrap;word-break:break-word;color:#a9b5c8;font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;margin:13px 0 0;max-height:230px;overflow:auto}.event-card{display:grid;grid-template-columns:8px 1fr;gap:11px;padding:12px 14px}.event-dot{width:8px;height:8px;border-radius:50%;background:var(--blue);margin-top:6px;box-shadow:0 0 0 5px rgba(134,169,223,.1)}.event-kind{font-size:11px;color:var(--blue);letter-spacing:.08em;text-transform:uppercase}.event-message{color:var(--text);margin-top:3px}.event-meta{color:var(--muted);font-size:11px;margin-top:5px}.empty{padding:22px;color:var(--muted)}.footer{color:var(--muted);font-size:12px;margin-top:22px}.footer code{color:var(--blue)}@keyframes reveal{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}@media(max-width:820px){.workspace{grid-template-columns:1fr}.hero{padding-top:58px}}@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:1ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition-duration:1ms!important}}
+</style></head><body><div class="shell"><div class="topbar"><div class="brand"><span class="mark">↗</span><span>small software / room</span></div><code id="room-id"></code></div>
+<header class="hero"><div class="eyebrow">local · inspectable · human-in-the-loop</div><h1>Launch Room</h1><p class="lede" id="goal"></p><div class="meta"><span class="pill status" id="status"></span><span class="pill" id="artifact-count"></span><span class="pill" id="event-count"></span></div></header>
+<main class="workspace"><section class="panel"><div class="panel-head"><h2 class="panel-title">artifacts / deliverables</h2><div class="filters"><button class="filter active" aria-pressed="true" data-filter="all">all</button><button class="filter" aria-pressed="false" data-filter="verified">verified</button><button class="filter" aria-pressed="false" data-filter="pending">pending</button></div></div><div class="list" id="artifacts" aria-live="polite"></div></section><section class="panel"><div class="panel-head"><h2 class="panel-title">event stream / trace</h2><span class="pill">replayable</span></div><div class="list" id="events"></div></section></main><p class="footer">The room stopped at the approval boundary. Run <code>room_runtime.py approve &lt;path&gt;</code> only after a human review.</p></div>
+<script>
+const room=__ROOM_DATA__;
+const $=selector=>document.querySelector(selector);
+$('#room-id').textContent=room.room_id;
+$('#goal').textContent=room.goal+' · for '+room.audience;
+$('#status').textContent=room.status.replaceAll('_',' ');$('#status').dataset.status=room.status;
+$('#artifact-count').textContent=room.artifacts.length+' artifacts';$('#event-count').textContent=room.events.length+' events';
+function renderArtifacts(filter='all'){
+  const list=$('#artifacts');list.replaceChildren();
+  const items=room.artifacts.filter(a=>filter==='all'||(filter==='verified'&&a.verified)||(filter==='pending'&&!a.verified));
+  if(!items.length){const empty=document.createElement('div');empty.className='empty';empty.textContent='Nothing in this view yet.';list.append(empty);return;}
+  items.forEach((artifact,index)=>{const card=document.createElement('article');card.className='artifact-card';card.style.setProperty('--delay',Math.min(index,8)*55+'ms');const head=document.createElement('div');head.className='artifact-head';const name=document.createElement('div');name.className='artifact-name';name.textContent=artifact.name;const check=document.createElement('div');check.className='check';check.textContent=artifact.verified?'✓ verified':'awaiting review';head.append(name,check);const content=document.createElement('pre');content.textContent=artifact.content;card.append(head,content);list.append(card);});
+}
+function renderEvents(){const list=$('#events');list.replaceChildren();room.events.slice().reverse().forEach((event,index)=>{const card=document.createElement('article');card.className='event-card';card.style.setProperty('--delay',Math.min(index,8)*45+'ms');const dot=document.createElement('div');dot.className='event-dot';const body=document.createElement('div');const kind=document.createElement('div');kind.className='event-kind';kind.textContent=event.kind;const message=document.createElement('div');message.className='event-message';message.textContent=event.message;const meta=document.createElement('div');meta.className='event-meta';meta.textContent=event.actor+' · '+new Date(event.timestamp).toLocaleString();body.append(kind,message,meta);card.append(dot,body);list.append(card);});}
+renderArtifacts();renderEvents();document.querySelectorAll('[data-filter]').forEach(button=>button.addEventListener('click',()=>{document.querySelectorAll('[data-filter]').forEach(item=>{item.classList.remove('active');item.setAttribute('aria-pressed','false');});button.classList.add('active');button.setAttribute('aria-pressed','true');renderArtifacts(button.dataset.filter);}));
+</script></body></html>"""
+    return template.replace("__ROOM_DATA__", payload)
 
 
 def main() -> None:
@@ -182,21 +240,44 @@ def main() -> None:
     demo.add_argument("--goal", default="validate a focused launch experiment")
     demo.add_argument("--audience", default="solo founders and small creator teams")
     demo.add_argument("--constraint", action="append", default=[])
+    demo.add_argument("--approve", action="store_true", help="explicitly approve after generating the room")
     inspect = sub.add_parser("inspect", help="inspect a saved room")
     inspect.add_argument("path", type=Path)
+    redirect = sub.add_parser("redirect", help="record a human instruction on a saved room")
+    redirect.add_argument("path", type=Path)
+    redirect.add_argument("instruction")
+    approve = sub.add_parser("approve", help="record explicit human approval on a saved room")
+    approve.add_argument("path", type=Path)
+    cancel = sub.add_parser("cancel", help="cancel a saved room")
+    cancel.add_argument("path", type=Path)
     args = parser.parse_args()
     if args.command == "demo":
         room = create_launch_room(args.goal, args.audience, args.constraint)
-        room.redirect("Keep the experiment concrete and make the first action easy to measure.")
-        room.approve()
+        if args.approve:
+            room.approve()
         room.save(args.out)
         print(f"Saved {room.room_id} ({room.status}) to {args.out}")
         print(f"Open {args.out / 'index.html'} to inspect the event stream.")
+    elif args.command == "inspect":
+        room = load_room(args.path)
+        print(f"{room.room_id} — {room.status}")
+        print(room.goal)
+        print(f"{len(room.artifacts)} artifacts · {len(room.events)} events · {len(room.experiences)} experiences")
+    elif args.command == "redirect":
+        room = load_room(args.path)
+        room.redirect(args.instruction)
+        room.save(args.path)
+        print(f"Recorded redirect on {room.room_id}")
+    elif args.command == "approve":
+        room = load_room(args.path)
+        room.approve()
+        room.save(args.path)
+        print(f"Approved {room.room_id} ({room.status})")
     else:
-        data = json.loads((args.path / "room.json").read_text(encoding="utf-8"))
-        print(f"{data['room_id']} — {data['status']}")
-        print(data["goal"])
-        print(f"{len(data['artifacts'])} artifacts · {len(data['events'])} events · {len(data['experiences'])} experiences")
+        room = load_room(args.path)
+        room.cancel()
+        room.save(args.path)
+        print(f"Cancelled {room.room_id} ({room.status})")
 
 
 if __name__ == "__main__":

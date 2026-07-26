@@ -74,7 +74,7 @@ Agents are becoming capable, but products still hide the work or give people a c
 
 ## X launch draft
 
-> I built a tiny open-source “Small Software Room.” Give it one messy launch goal and it creates a hypothesis, research plan, landing page, distribution drafts, and success criteria—then actually stops at a human approval boundary. Every event and verification check is inspectable.
+> Small Software Room is an approval-controlled workspace for model-backed product workflows. Teams give it a goal, audience, and constraints; it returns structured artifacts, records model/usage trace data, verifies the run, and stops for a human decision before external action. Self-host it or run the deterministic planner locally.
 >
 > https://github.com/zephyr2800/small-software-room
 

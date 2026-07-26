@@ -8,6 +8,7 @@ adapter when connecting a real agent.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -45,6 +46,23 @@ class Event:
     message: str
     data: dict[str, Any] = field(default_factory=dict)
     timestamp: str = field(default_factory=now)
+    sequence: int = 0
+    prev_hash: str = ""
+    hash: str = ""
+
+
+def event_digest(event: Event) -> str:
+    payload = {
+        "sequence": event.sequence,
+        "kind": event.kind,
+        "actor": event.actor,
+        "message": event.message,
+        "data": event.data,
+        "timestamp": event.timestamp,
+        "prev_hash": event.prev_hash,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 @dataclass
@@ -61,6 +79,9 @@ class RoomPolicy:
     require_approval: bool = True
     last_instruction: str = ""
     planner: str = "deterministic"
+    redirect_roles: list[str] = field(default_factory=lambda: ["owner", "builder"])
+    approval_roles: list[str] = field(default_factory=lambda: ["owner", "approver"])
+    cancellation_roles: list[str] = field(default_factory=lambda: ["owner", "approver"])
 
 
 @dataclass
@@ -76,7 +97,39 @@ class Room:
     experiences: list[dict[str, str]] = field(default_factory=list)
 
     def emit(self, kind: str, actor: str, message: str, **data: Any) -> None:
-        self.events.append(Event(kind=kind, actor=actor, message=message, data=data))
+        event = Event(
+            kind=kind,
+            actor=actor,
+            message=message,
+            data=data,
+            sequence=len(self.events) + 1,
+            prev_hash=self.events[-1].hash if self.events else "",
+        )
+        event.hash = event_digest(event)
+        self.events.append(event)
+
+    def authorize(self, action: str, role: str) -> None:
+        role_sets = {
+            "redirect": self.policy.redirect_roles,
+            "approve": self.policy.approval_roles,
+            "cancel": self.policy.cancellation_roles,
+        }
+        allowed = role_sets[action]
+        if role not in allowed:
+            raise PermissionError(f"Role {role!r} cannot {action}; allowed roles: {', '.join(allowed)}")
+
+    def audit(self) -> list[str]:
+        failures: list[str] = []
+        previous_hash = ""
+        for expected_sequence, event in enumerate(self.events, start=1):
+            if event.sequence != expected_sequence:
+                failures.append(f"Event sequence mismatch at position {expected_sequence}")
+            if event.prev_hash != previous_hash:
+                failures.append(f"Event {expected_sequence} has an invalid previous hash")
+            if event.hash != event_digest(event):
+                failures.append(f"Event {expected_sequence} has an invalid hash")
+            previous_hash = event.hash
+        return failures
 
     def add_artifact(self, name: str, content: str, kind: str = "markdown") -> None:
         self.artifacts.append(Artifact(name=name, content=content, kind=kind))
@@ -107,7 +160,8 @@ class Room:
         self.status = "awaiting_approval"
         self.emit("approval.requested", "agent", reason, room_id=self.room_id)
 
-    def approve(self) -> None:
+    def approve(self, actor: str = "human", role: str = "owner") -> None:
+        self.authorize("approve", role)
         if self.status != "awaiting_approval":
             raise RuntimeError(f"Room is not awaiting approval: {self.status}")
         failures = self.verify()
@@ -120,14 +174,15 @@ class Room:
             "outcome": "Approved by the human operator",
             "lesson": "Keep the launch experiment narrow and measurable",
         })
-        self.emit("approval.granted", "human", "Human approved the launch experiment")
+        self.emit("approval.granted", actor, "Human approved the launch experiment", role=role)
         self.emit("run.completed", "room", "Launch Room completed")
 
-    def redirect(self, instruction: str, planner: "Planner | None" = None) -> None:
+    def redirect(self, instruction: str, planner: "Planner | None" = None, actor: str = "human", role: str = "owner") -> None:
+        self.authorize("redirect", role)
         if self.status not in {"awaiting_approval", "running"}:
             raise RuntimeError(f"Room cannot be redirected from status: {self.status}")
         self.policy.last_instruction = instruction
-        self.emit("human.redirected", "human", instruction, instruction=instruction)
+        self.emit("human.redirected", actor, instruction, instruction=instruction, role=role)
         self.artifacts.clear()
         build_with_planner(self, planner or DeterministicPlanner())
         failures = self.verify()
@@ -135,11 +190,12 @@ class Room:
             raise RuntimeError("Redirected room verification failed: " + "; ".join(failures))
         self.request_approval("Review the revised artifacts, then approve or redirect the room")
 
-    def cancel(self) -> None:
+    def cancel(self, actor: str = "human", role: str = "owner") -> None:
+        self.authorize("cancel", role)
         if self.status == "completed":
             raise RuntimeError("Completed rooms cannot be cancelled")
         self.status = "cancelled"
-        self.emit("run.cancelled", "human", "Human cancelled the room")
+        self.emit("run.cancelled", actor, "Human cancelled the room", role=role)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -162,7 +218,18 @@ class Room:
             require_approval=bool(policy_data.get("require_approval", True)),
             last_instruction=str(policy_data.get("last_instruction", "")),
             planner=str(policy_data.get("planner", "deterministic")),
+            redirect_roles=[str(item) for item in policy_data.get("redirect_roles", ["owner", "builder"])],
+            approval_roles=[str(item) for item in policy_data.get("approval_roles", ["owner", "approver"])],
+            cancellation_roles=[str(item) for item in policy_data.get("cancellation_roles", ["owner", "approver"])],
         )
+        raw_events = data.get("events", [])
+        legacy_unsealed = bool(raw_events) and all(not event.get("hash") for event in raw_events)
+        events = [Event(**event) for event in raw_events]
+        if legacy_unsealed:
+            for sequence, event in enumerate(events, start=1):
+                event.sequence = sequence
+                event.prev_hash = events[sequence - 2].hash if sequence > 1 else ""
+                event.hash = event_digest(event)
         return cls(
             goal=str(data["goal"]),
             audience=str(data["audience"]),
@@ -170,7 +237,7 @@ class Room:
             room_id=str(data["room_id"]),
             status=str(data.get("status", "created")),
             policy=policy,
-            events=[Event(**event) for event in data.get("events", [])],
+            events=events,
             artifacts=[Artifact(**artifact) for artifact in data.get("artifacts", [])],
             experiences=[dict(experience) for experience in data.get("experiences", [])],
         )
@@ -290,8 +357,13 @@ def planner_from_args(args: argparse.Namespace) -> Planner:
     return OpenAICompatiblePlanner(args.base_url, args.model, os.environ.get(args.api_key_env), args.timeout)
 
 
-def load_room(path: Path) -> Room:
-    return Room.from_dict(json.loads((path / "room.json").read_text(encoding="utf-8")))
+def load_room(path: Path, verify_integrity: bool = True) -> Room:
+    room = Room.from_dict(json.loads((path / "room.json").read_text(encoding="utf-8")))
+    if verify_integrity:
+        failures = room.audit()
+        if failures:
+            raise RuntimeError("Room audit failed: " + "; ".join(failures))
+    return room
 
 
 def render_html(room: Room) -> str:
@@ -339,6 +411,10 @@ def main() -> None:
         command.add_argument("--api-key-env", default="ROOM_API_KEY")
         command.add_argument("--timeout", type=float, default=60.0)
 
+    def add_control_options(command: argparse.ArgumentParser) -> None:
+        command.add_argument("--actor", default="human", help="stable actor identifier recorded in the audit stream")
+        command.add_argument("--role", default="owner", help="policy role used for this control action")
+
     demo = sub.add_parser("demo", help="run the deterministic Launch Room demo")
     demo.add_argument("--out", type=Path, default=Path("demo-out"))
     demo.add_argument("--goal", default="validate a focused launch experiment")
@@ -359,10 +435,15 @@ def main() -> None:
     redirect.add_argument("path", type=Path)
     redirect.add_argument("instruction")
     add_planner_options(redirect)
+    add_control_options(redirect)
     approve = sub.add_parser("approve", help="record explicit human approval on a saved room")
     approve.add_argument("path", type=Path)
+    add_control_options(approve)
     cancel = sub.add_parser("cancel", help="cancel a saved room")
     cancel.add_argument("path", type=Path)
+    add_control_options(cancel)
+    audit = sub.add_parser("audit", help="verify the tamper-evident event stream")
+    audit.add_argument("path", type=Path)
     args = parser.parse_args()
     if args.command in {"demo", "create"}:
         room = create_launch_room(args.goal, args.audience, args.constraint, planner_from_args(args))
@@ -378,17 +459,25 @@ def main() -> None:
         print(f"{len(room.artifacts)} artifacts · {len(room.events)} events · {len(room.experiences)} experiences")
     elif args.command == "redirect":
         room = load_room(args.path)
-        room.redirect(args.instruction, planner_from_args(args))
+        room.redirect(args.instruction, planner_from_args(args), args.actor, args.role)
         room.save(args.path)
         print(f"Recorded redirect on {room.room_id}")
     elif args.command == "approve":
         room = load_room(args.path)
-        room.approve()
+        room.approve(args.actor, args.role)
         room.save(args.path)
         print(f"Approved {room.room_id} ({room.status})")
+    elif args.command == "audit":
+        room = load_room(args.path, verify_integrity=False)
+        failures = room.audit()
+        if failures:
+            print("AUDIT FAILED")
+            print("\n".join(failures))
+            raise SystemExit(1)
+        print(f"Audit passed: {len(room.events)} events in {room.room_id}")
     else:
         room = load_room(args.path)
-        room.cancel()
+        room.cancel(args.actor, args.role)
         room.save(args.path)
         print(f"Cancelled {room.room_id} ({room.status})")
 

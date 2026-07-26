@@ -47,6 +47,21 @@ class RoomTests(unittest.TestCase):
         room.approve()
         self.assertTrue(all(artifact.verified for artifact in room.artifacts))
 
+    def test_event_stream_is_tamper_evident(self):
+        room = create_launch_room("validate an idea", "builders", [])
+        self.assertEqual(room.audit(), [])
+        room.events[0].message = "rewritten after the fact"
+        self.assertTrue(room.audit())
+
+    def test_control_roles_are_explicit_and_recorded(self):
+        room = create_launch_room("validate an idea", "builders", [])
+        with self.assertRaises(PermissionError):
+            room.approve(actor="reviewer-1", role="observer")
+        room.approve(actor="reviewer-1", role="approver")
+        approval = next(event for event in room.events if event.kind == "approval.granted")
+        self.assertEqual(approval.actor, "reviewer-1")
+        self.assertEqual(approval.data["role"], "approver")
+
     def test_room_round_trips_before_explicit_approval(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)

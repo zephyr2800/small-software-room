@@ -84,6 +84,8 @@ Set `ROOM_BASE_URL` for a self-hosted `/v1/chat/completions` endpoint. The room 
 
 The protocol and state boundaries are documented in [`docs/architecture.md`](docs/architecture.md). The visual inspector is deliberately a product surface, not a debug dump: it shows what was made, what passed, and where a person must decide.
 
+For a concrete buyer/pilot workflow, see [`docs/pilot.md`](docs/pilot.md).
+
 ## Why it exists
 
 Agents are becoming capable, but products still hide the work or give people a coarse prompt box. A room makes the agent’s actions, checkpoints, tools, artifacts, and corrections visible. The product boundary is the room protocol: model adapters can improve planning while the control surface, verifier, event stream, and human approval boundary remain the same.

@@ -8,9 +8,11 @@ Solo founders, product builders, and small creator teams who want an agent to pr
 
 ```bash
 python3 room_runtime.py demo --out /tmp/room-user-test
-open /tmp/room-user-test/index.html
+# macOS: open /tmp/room-user-test/index.html
 python3 room_runtime.py redirect /tmp/room-user-test "Make the first action measurable in one session"
 python3 room_runtime.py approve /tmp/room-user-test
+# Any platform: instead of `open`, run this as a separate command and visit http://localhost:8000
+# python3 -m http.server 8000 --directory /tmp/room-user-test
 ```
 
 Inspect the event stream and answer:

@@ -15,7 +15,10 @@ class RoomTests(unittest.TestCase):
 
     def test_redirect_and_approval_complete_the_run(self):
         room = create_launch_room("test a workflow", "small teams", [])
+        before = [artifact.content for artifact in room.artifacts]
         room.redirect("Use a single measurable success criterion")
+        self.assertNotEqual(before, [artifact.content for artifact in room.artifacts])
+        self.assertEqual(room.status, "awaiting_approval")
         room.approve()
         self.assertEqual(room.status, "completed")
         self.assertEqual(room.policy.last_instruction, "Use a single measurable success criterion")
@@ -34,6 +37,13 @@ class RoomTests(unittest.TestCase):
         html = render_html(room)
         self.assertNotIn("innerHTML", html)
         self.assertIn("textContent", html)
+        self.assertNotIn("</script><img", html)
+
+    def test_approval_rechecks_artifacts(self):
+        room = create_launch_room("validate an idea", "builders", [])
+        room.artifacts[0].verified = False
+        room.approve()
+        self.assertTrue(all(artifact.verified for artifact in room.artifacts))
 
     def test_room_round_trips_before_explicit_approval(self):
         with tempfile.TemporaryDirectory() as directory:

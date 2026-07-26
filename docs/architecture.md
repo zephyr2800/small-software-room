@@ -24,8 +24,8 @@ flowchart LR
 | Plan | goal, audience, constraints | makes the task inspectable |
 | Build | artifact kind, content, status | shows what the agent actually made |
 | Verify | checks and failures | separates “generated” from “ready” |
-| Decide | redirect, approve, cancel | keeps authority with a person |
+| Decide | redirect, approve, cancel | keeps authority with a person; approval re-verifies |
 
 ## Deliberate limits
 
-The current planner is deterministic and produces launch artifacts for one example workflow. It does not claim to be a general autonomous product builder. The next adapter can replace the planner while preserving the state file, event names, verifier, and approval boundary.
+The current planner is deterministic and produces launch artifacts for one example workflow. A redirect records the instruction, rebuilds the artifacts, and returns the room to the approval boundary. It does not claim to be a general autonomous product builder. The next adapter can replace the planner while preserving the state file, event names, verifier, and approval boundary.

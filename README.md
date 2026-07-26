@@ -33,6 +33,8 @@ python3 room_runtime.py redirect demo-out "Make the first action measurable in o
 python3 room_runtime.py approve demo-out
 ```
 
+`redirect` rebuilds the artifacts with the instruction recorded in the room. `approve` runs the verifier again before it can mark the room complete.
+
 The demo has no API key and no cloud dependency. The room protocol, event stream, approval boundary, and verification loop are useful before connecting a real model.
 
 ## What is here

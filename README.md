@@ -4,7 +4,7 @@
 
 <p align="center"><strong>Build a small, workflow-specific app with an agent while keeping every decision visible.</strong><br>Local-first · inspectable · human-in-the-loop</p>
 
-<p align="center"><a href="https://github.com/zephyr2800/small-software-room/actions/workflows/ci.yml"><img src="https://github.com/zephyr2800/small-software-room/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://img.shields.io/badge/tests-5%20passing-91c6aa?style=flat-square" alt="5 tests passing"> <img src="https://img.shields.io/badge/local--first-86a9df?style=flat-square" alt="local first"></p>
+<p align="center"><a href="https://github.com/zephyr2800/small-software-room/actions/workflows/ci.yml"><img src="https://github.com/zephyr2800/small-software-room/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://img.shields.io/badge/tests-6%20passing-91c6aa?style=flat-square" alt="6 tests passing"> <img src="https://img.shields.io/badge/local--first-86a9df?style=flat-square" alt="local first"></p>
 
 An inspectable, human-controlled agent room for building a workflow-specific app. It is a tiny reference implementation of YC’s **A Cloud for Small Software** and **Multiplayer AI** ideas.
 

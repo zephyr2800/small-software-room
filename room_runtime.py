@@ -65,6 +65,13 @@ EVENT_ACTORS: dict[str, frozenset[str]] = {
     "tool.claimed": frozenset({AGENT_ACTOR}),
 }
 
+CONTROL_ROLE_FIELDS = {
+    "approval.granted": "approval_roles",
+    "human.redirected": "redirect_roles",
+    "run.cancelled": "cancellation_roles",
+    "policy.updated": "approval_roles",
+}
+
 
 class RoomIntegrityError(ValueError):
     """The on-disk room bundle cannot be trusted."""
@@ -110,6 +117,18 @@ def _sha256_bytes(value: bytes) -> str:
 
 def _sha256_json(value: Any) -> str:
     return _sha256_bytes(_canonical_json(value))
+
+
+def event_digest(event: "Event") -> str:
+    return _sha256_json({
+        "kind": event.kind,
+        "actor": event.actor,
+        "message": event.message,
+        "data": event.data,
+        "timestamp": event.timestamp,
+        "sequence": event.sequence,
+        "prev_hash": event.prev_hash,
+    })
 
 
 def _validate_tool_name(tool: Any) -> str:
@@ -174,6 +193,9 @@ class Event:
     message: str
     data: dict[str, Any] = field(default_factory=dict)
     timestamp: str = field(default_factory=now)
+    sequence: int = 0
+    prev_hash: str = ""
+    hash: str = ""
 
 
 @dataclass
@@ -190,6 +212,9 @@ class RoomPolicy:
     require_approval: bool = True
     last_instruction: str = ""
     planner: str = "deterministic"
+    redirect_roles: list[str] = field(default_factory=lambda: ["owner", "builder"])
+    approval_roles: list[str] = field(default_factory=lambda: ["owner", "approver"])
+    cancellation_roles: list[str] = field(default_factory=lambda: ["owner", "approver"])
 
 
 @dataclass
@@ -209,12 +234,21 @@ class Room:
     migration: dict[str, Any] = field(default_factory=dict)
 
     def emit(self, kind: str, actor: str, message: str, **data: Any) -> None:
-        self._authorize_event(kind, actor)
+        self._authorize_event(kind, actor, data.get("role"))
         if not isinstance(message, str) or not message:
             raise RoomIntegrityError("Event message must be a non-empty string")
         _validate_json_value(data, f"event {kind} data")
         self._validate_tool_claims(data)
-        self.events.append(Event(kind=kind, actor=actor, message=message, data=data))
+        event = Event(
+            kind=kind,
+            actor=actor,
+            message=message,
+            data=data,
+            sequence=len(self.events) + 1,
+            prev_hash=self.events[-1].hash if self.events else "",
+        )
+        event.hash = event_digest(event)
+        self.events.append(event)
 
     def add_artifact(self, name: str, content: str, kind: str = "markdown") -> None:
         _validate_artifact_name(name)
@@ -257,8 +291,8 @@ class Room:
         self.status = "awaiting_approval"
         self.emit("approval.requested", AGENT_ACTOR, reason, room_id=self.room_id)
 
-    def approve(self, actor: str = HUMAN_ACTOR) -> None:
-        self._authorize_event("approval.granted", actor)
+    def approve(self, actor: str = HUMAN_ACTOR, role: str = "owner") -> None:
+        self._authorize_event("approval.granted", actor, role)
         if not self.policy.require_approval:
             raise RoomStateError("Approval is disabled by the room policy")
         if self.status != "awaiting_approval":
@@ -273,17 +307,17 @@ class Room:
             "outcome": "Approved by the human operator",
             "lesson": "Keep the launch experiment narrow and measurable",
         })
-        self.emit("approval.granted", actor, "Human approved the launch experiment")
+        self.emit("approval.granted", actor, "Human approved the launch experiment", role=role)
         self.emit("run.completed", ROOM_ACTOR, "Launch Room completed")
 
-    def redirect(self, instruction: str, planner: "Planner | None" = None, actor: str = HUMAN_ACTOR) -> None:
-        self._authorize_event("human.redirected", actor)
+    def redirect(self, instruction: str, planner: "Planner | None" = None, actor: str = HUMAN_ACTOR, role: str = "owner") -> None:
+        self._authorize_event("human.redirected", actor, role)
         if self.status not in {"awaiting_approval", "running"}:
             raise RoomStateError(f"Room cannot be redirected from status: {self.status}")
         if not isinstance(instruction, str) or not instruction.strip():
             raise RoomIntegrityError("Redirect instruction must be non-empty text")
         self.policy.last_instruction = instruction
-        self.emit("human.redirected", actor, instruction, instruction=instruction)
+        self.emit("human.redirected", actor, instruction, instruction=instruction, role=role)
         self.artifacts.clear()
         build_with_planner(self, planner or DeterministicPlanner())
         failures = self.verify()
@@ -291,12 +325,12 @@ class Room:
             raise RoomStateError("Redirected room verification failed: " + "; ".join(failures))
         self.request_approval("Review the revised artifacts, then approve or redirect the room")
 
-    def cancel(self, actor: str = HUMAN_ACTOR) -> None:
-        self._authorize_event("run.cancelled", actor)
+    def cancel(self, actor: str = HUMAN_ACTOR, role: str = "owner") -> None:
+        self._authorize_event("run.cancelled", actor, role)
         if self.status == "completed":
             raise RoomStateError("Completed rooms cannot be cancelled")
         self.status = "cancelled"
-        self.emit("run.cancelled", actor, "Human cancelled the room")
+        self.emit("run.cancelled", actor, "Human cancelled the room", role=role)
 
     def update_policy(
         self,
@@ -304,8 +338,9 @@ class Room:
         allowed_tools: list[str] | None = None,
         require_approval: bool | None = None,
         actor: str = HUMAN_ACTOR,
+        role: str = "owner",
     ) -> None:
-        self._authorize_event("policy.updated", actor)
+        self._authorize_event("policy.updated", actor, role)
         if self.status in {"completed", "cancelled"}:
             raise RoomStateError(f"Room policy cannot change from status: {self.status}")
         next_policy = RoomPolicy(
@@ -313,12 +348,15 @@ class Room:
             require_approval=self.policy.require_approval if require_approval is None else require_approval,
             last_instruction=self.policy.last_instruction,
             planner=self.policy.planner,
+            redirect_roles=list(self.policy.redirect_roles),
+            approval_roles=list(self.policy.approval_roles),
+            cancellation_roles=list(self.policy.cancellation_roles),
         )
         self._validate_policy(next_policy)
         if self.status == "awaiting_approval" and not next_policy.require_approval:
             raise RoomStateError("Cannot disable approval while a room is awaiting approval")
         self.policy = next_policy
-        self.emit("policy.updated", actor, "Human updated the room policy", policy=asdict(next_policy))
+        self.emit("policy.updated", actor, "Human updated the room policy", policy=asdict(next_policy), role=role)
 
     def claim_tool(self, tool: str, actor: str = AGENT_ACTOR, purpose: str = "") -> None:
         self._authorize_event("tool.claimed", actor)
@@ -352,13 +390,31 @@ class Room:
             for tool in tools:
                 self._assert_tool_allowed(tool)
 
-    @staticmethod
-    def _authorize_event(kind: str, actor: str) -> None:
+    def _authorize_event(self, kind: str, actor: str, role: str | None = None) -> None:
+        role_field = CONTROL_ROLE_FIELDS.get(kind)
+        if role_field is not None:
+            allowed_roles = getattr(self.policy, role_field)
+            if not isinstance(actor, str) or not actor.strip() or role not in allowed_roles:
+                raise AuthorizationError(f"Actor {actor!r} with role {role!r} is not authorized for {kind}")
+            return
         allowed = EVENT_ACTORS.get(kind)
         if allowed is None:
             raise AuthorizationError(f"Unknown event kind: {kind}")
         if actor not in allowed:
             raise AuthorizationError(f"Actor {actor!r} is not authorized for {kind}")
+
+    def audit(self) -> list[str]:
+        failures: list[str] = []
+        previous_hash = ""
+        for expected_sequence, event in enumerate(self.events, start=1):
+            if event.sequence != expected_sequence:
+                failures.append(f"Event sequence mismatch at position {expected_sequence}")
+            if event.prev_hash != previous_hash:
+                failures.append(f"Event {expected_sequence} has an invalid previous hash")
+            if event.hash != event_digest(event):
+                failures.append(f"Event {expected_sequence} has an invalid hash")
+            previous_hash = event.hash
+        return failures
 
     def _validate_policy(self, policy: RoomPolicy | None = None) -> None:
         current = policy or self.policy
@@ -367,13 +423,21 @@ class Room:
             raise RoomIntegrityError("policy.require_approval must be boolean")
         if not isinstance(current.last_instruction, str) or not isinstance(current.planner, str):
             raise RoomIntegrityError("policy text fields must be strings")
+        for field_name in ("redirect_roles", "approval_roles", "cancellation_roles"):
+            roles = getattr(current, field_name)
+            if not isinstance(roles, list) or not roles or any(not isinstance(role, str) or not role.strip() for role in roles):
+                raise RoomIntegrityError(f"policy.{field_name} must be a non-empty list of role names")
+            if len(set(roles)) != len(roles):
+                raise RoomIntegrityError(f"policy.{field_name} must not contain duplicates")
 
     def _validate_events_and_tools(self) -> None:
         self._validate_policy()
         for event in self.events:
             if not isinstance(event.kind, str) or not isinstance(event.actor, str) or not isinstance(event.message, str):
                 raise RoomIntegrityError("Events must contain string kind, actor, and message")
-            self._authorize_event(event.kind, event.actor)
+            self._authorize_event(event.kind, event.actor, event.data.get("role"))
+            if event.sequence < 1 or not event.hash:
+                raise RoomIntegrityError(f"Event {event.kind} is missing its integrity chain fields")
             if not isinstance(event.data, dict):
                 raise RoomIntegrityError(f"Event data must be an object: {event.kind}")
             _validate_json_value(event.data, f"event {event.kind} data")
@@ -455,6 +519,9 @@ class Room:
             require_approval=bool(policy_data.get("require_approval", True)),
             last_instruction=str(policy_data.get("last_instruction", "")),
             planner=str(policy_data.get("planner", "deterministic")),
+            redirect_roles=[str(item) for item in policy_data.get("redirect_roles", ["owner", "builder"])],
+            approval_roles=[str(item) for item in policy_data.get("approval_roles", ["owner", "approver"])],
+            cancellation_roles=[str(item) for item in policy_data.get("cancellation_roles", ["owner", "approver"])],
         )
         room = cls(
             goal=str(data["goal"]),
@@ -469,6 +536,9 @@ class Room:
                 message=str(event["message"]),
                 data=dict(event.get("data", {})),
                 timestamp=str(event.get("timestamp", now())),
+                sequence=int(event.get("sequence", 0)),
+                prev_hash=str(event.get("prev_hash", "")),
+                hash=str(event.get("hash", "")),
             ) for event in data.get("events", [])],
             artifacts=[Artifact(
                 name=str(artifact["name"]),
@@ -482,6 +552,11 @@ class Room:
             revision=int(data.get("revision", 0)),
             migration=dict(data.get("migration", {})),
         )
+        if room.events and all(not event.hash for event in room.events):
+            for sequence, event in enumerate(room.events, start=1):
+                event.sequence = sequence
+                event.prev_hash = room.events[sequence - 2].hash if sequence > 1 else ""
+                event.hash = event_digest(event)
         room._validate_state(allow_legacy=allow_legacy)
         return room
 

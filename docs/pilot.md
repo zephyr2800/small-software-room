@@ -27,6 +27,13 @@ bundle that can be reviewed in a browser.
 Success means the workflow reaches a useful review packet faster while the team
 can explain exactly what the model did, what it did not do, and who approved it.
 
+## Pilot scorecard
+
+Measure time-to-reviewable-packet, redirect count, artifact acceptance rate,
+verification failure rate, approval rate, replay fidelity, and blocked unsafe
+actions. A successful pilot has no unexplained actor/role decision and no
+integrity mismatch after export, reload, or concurrent-write tests.
+
 ## Trust boundary
 
 The default runtime is local and does not execute generated code or tools. A

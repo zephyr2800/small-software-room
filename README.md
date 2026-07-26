@@ -35,6 +35,20 @@ python3 room_runtime.py approve demo-out
 
 `redirect` rebuilds the artifacts with the instruction recorded in the room. `approve` runs the verifier again before it can mark the room complete.
 
+Controls accept `--actor` and `--role`, so a team can record who redirected,
+approved, or cancelled a room and apply the policy’s allowed role lists:
+
+```bash
+python3 room_runtime.py approve demo-out --actor alice --role approver
+python3 room_runtime.py audit demo-out
+```
+
+The event stream is hash-chained and every mutating command checks it before
+changing the room. This makes accidental or post-hoc edits visible. The role
+check is an auditable policy boundary; production deployments should connect it
+to their identity provider rather than treating a CLI role flag as
+authentication.
+
 The demo has no API key and no cloud dependency. The room protocol, event stream, approval boundary, and verification loop are useful before connecting a real model.
 
 ## Run a real planner
@@ -61,6 +75,8 @@ Set `ROOM_BASE_URL` for a self-hosted `/v1/chat/completions` endpoint. The room 
 - human redirect, approval, and cancellation controls
 - explicit tool policy
 - replayable event stream
+- tamper-evident, hash-chained event stream
+- auditable actor and role controls for redirect, approval, and cancellation
 - artifact verification
 - experience records for a personal/company memory adapter
 - a standalone HTML inspection view
